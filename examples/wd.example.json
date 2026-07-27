@@ -1,0 +1,13 @@
+{
+  "_说明": "vast-watchdog配置文件示例：键与长参数同名（连字符换下划线）。显式命令行参数永远覆盖这里的同名项。破坏确认门（i_accept_data_loss/checkpoint_synced）禁止写进本文件，必须每次在命令行亲手敲。含webhook与api_key时建议chmod 600。",
+  "webhook": "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx",
+  "webhook_format": "feishu",
+  "webhook_secret": "你的签名secret",
+  "gpu_rate": 0.35,
+  "storage_rate": 0.01,
+  "stall_min": 30,
+  "gpu_idle_min": 20,
+  "heartbeat_hours": 8,
+  "evidence_log_lines": 20,
+  "on_trigger": "notify"
+}

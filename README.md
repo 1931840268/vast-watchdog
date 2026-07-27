@@ -64,6 +64,17 @@ NaN压过done是动作级的：NaN已触发（无论同tick还是更早）时，
 
 **一台实例跑多个实验**：每个实验一份日志、一个探针、一个`--name`——通知自带`run_name`（半夜分得清死的是哪个实验），state路径自动隔离（`state-<name>.json`）。同实例多探针时，至多让一个探针持有stop/destroy预授权。
 
+## v0.5新能力
+
+- **心跳晨检**`--heartbeat-hours 8`：每8小时一条「仍在守护：ARMED，GPU尾采样，已烧$X」——起床摸手机扫一眼即完成晨检；**心跳的缺席本身就是探针已死的信号**。默认关，最小0.5小时，只推荐8～12小时档（心跳是晨检不是监控流）。
+- **验尸报告**（自动，无需配置）：探针所有正常退出都会在state里盖`clean`章；下次布防若发现上一只探针没盖章（被OOM杀、实例重启带走），armed通知自动附`postmortem`——它死于何时、无人守护的空窗有多久。静默死亡从此变成迟到但必达的事实。
+- **证据尾巴**（默认开）：触发通知自带最近20行日志（`log_tail`，字节上限4096可调）——半夜在飞书里当场判断真死假死（走没走到save checkpoint、最后epoch到几），不用起床SSH。destroy会连日志带state一起删，这条通知是唯一机外幸存证据。
+- **配置文件**`--config wd.json`：webhook、费率、阈值这些天天重敲的稳定项固化进文件（随`watchdog.py`一起scp），日常命令缩成一行；显式CLI参数永远覆盖；**破坏确认门两键禁止写进配置文件**（必须每次亲手敲）；绝不自动加载任何默认路径。示例见`examples/wd.example.json`。
+- **状态速查**`--status`：`ssh your-instance python3 watchdog.py --status`直接打印人类可读摘要（armed与否、静默多久、已触发什么、探针死没死）。
+- **随实例自启**：`examples/onstart.sh`——粘贴进Vast模板onstart字段，实例每次启动自动导出环境变量、拉取探针、带自动重启地布防（外层`while true`；退出码0善终与2配置错误都不再重启）。
+- **60秒本地试通**：`examples/webhook_receiver.py`起本地接收端，配`--test-fire`看完整payload长什么样。
+- 小件：`--gpu-index 0,1`只观察指定GPU（共享/异构实例）；`--webhook-header "X-Token: xxx"`给自架转发服务加鉴权头（可重复）。
+
 预授权止损（可选，分级；**先把API key放进容器**，见下）：
 
 ```bash
@@ -137,6 +148,8 @@ Claude Code等编码agent可直接用这条命令拉状态。
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+**当前状态如实说明**：107个测试覆盖到v0.4.1的全部核心（v0.5新功能暂以「既有回归全绿＋CLI冒烟」验证，专属测试补齐中——清单见`DESIGN.md`§13.31，补齐前不打tag）。
 
 107个测试、约340条断言，分两层：104个单元测试全部离线（时钟、日志、GPU采样、网络传输均为注入假件；rename轮转一例依赖POSIX，Windows上自动跳过）；3个**端到端测试拉起真实的watchdog.py子进程**，对着本地HTTP服务器（扮演webhook与Vast API，实例列表响应按真实体量仿真）走通完整链路——NaN触发到stop、飞书信封演习弹、坏webhook拒绝布防。不需要GPU、不碰真Vast API。v0.2经两名独立评审修订（部署评审联网核实了Vast API端点/认证/环境变量名与官方文档一致），v0.3加布防API预检与端到端实测，v0.4经4设计师＋2评委多agent设计panel裁决新增飞书信封/善终规则/演习弹/多实验隔离/权限告警，v0.4.1经发布前双审计（隐私专项＋增量对抗评审）修复，全部偏离记录见`DESIGN.md`§13。
 

@@ -1,6 +1,6 @@
 # vast-watchdog设计基线
 
-版本：v0.4.1（v0.1→v0.2两名独立评审修订；v0.3布防API预检＋真进程e2e；v0.4经4设计师＋2评委多agent设计panel裁决新增；v0.4.1发布前双审计修复，见§13）　·　日期：2026-07-27　·　立项依据：立项前经14路agent调研与3路针对性查新确认「训练已死但实例仍在计费」为无人占据的真实空白（内部调研档案，未随仓库发布）
+版本：v0.5.0（v0.1→v0.2两名独立评审修订；v0.3布防API预检＋真进程e2e；v0.4设计panel裁决新增；v0.4.1发布前双审计修复；v0.5.0功能扩充轮——**注意§13.31的测试债**，见§13）　·　日期：2026-07-27　·　立项依据：立项前经14路agent调研与3路针对性查新确认「训练已死但实例仍在计费」为无人占据的真实空白（内部调研档案，未随仓库发布）
 
 ## 1. 一句话定位
 
@@ -71,7 +71,7 @@ WAITING ──任一武装条件满足──> ARMED ──规则触发──> TR
 - **飞书信封**（v0.4，设计panel裁决的唯一厂商适配）：`--webhook-format feishu`把同一次POST包装为飞书自定义机器人信封（text首行固定「vast-watchdog」开头，兼作关键词过滤；中文摘要＋完整原始JSON附尾零信息丢失），可选`--webhook-secret`做HMAC-SHA256签名。关键行为：feishu模式解析响应体，**HTTP 2xx但body code!=0一律判发送失败**——飞书拒收时HTTP仍返200，只看状态码会让armed自检虚假通过；响应体无code字段或非JSON则按成功处理。**边界焊死：厂商名单只raw/feishu两个值，永不扩展**（钉钉/企微等一律「自架转发服务」），这是对查新must_not_build第5条滑坡风险的显式防线。
 - **布防自检通知**：启动即发一条`event="armed"`测试通知（含生效规则、预授权动作、全部布防警告）；配置了`--webhook`但自检失败→**拒绝布防**（通知通道是核心保护，带病布防等于给用户虚假安全感）。
 - **每条通知附成本读数**（查新确认全场竞品无此项，是通知内容的独有卖点）：`--gpu-rate`（$/时，用户从租卡页抄）＋可选`--storage-rate`。口径写死在字段名里：自探针启动起算，不是实例总燃烧。费率不给则只报时长不报金额，不猜。
-- 触发通知payload字段（与实现严格一致）：`source`、`rule`、`reason`、`evidence`、`armed`、`armed_by`、`planned_action`（仅通知类规则恒为notify）、`instance_id`、`hostname`、`ts`（Unix epoch秒UTC）、`ts_iso`、`gpu_util_tail`（开`--gpu`时最近10个采样）、`probe_uptime_hours`、`gpu_rate_usd_hr`/`storage_rate_usd_hr`/`hourly_total_usd`/`est_burned_usd_since_probe_start`（给了费率才有）。结果通知在此之上追加`action_taken`与`action_result`（destroy另附`checkpoint_synced`声明文本）。另有五类事件通知：`armed`（布防自检，含全部布防警告与`checkpoint_synced`）、`arm-refused`（预检拒绝布防的原因）、`action-retry-succeeded`、`action-forbidden`（401/403权限拒绝，只发首个）、`watchdog-internal-error`（内部异常首次发生时，单次尝试）。
+- 触发通知payload字段（与实现严格一致）：`source`、`rule`、`reason`、`evidence`、`armed`、`armed_by`、`planned_action`（仅通知类规则恒为notify）、`instance_id`、`hostname`、`ts`（Unix epoch秒UTC）、`ts_iso`、`gpu_util_tail`（开`--gpu`时最近10个采样）、`probe_uptime_hours`、`gpu_rate_usd_hr`/`storage_rate_usd_hr`/`hourly_total_usd`/`est_burned_usd_since_probe_start`（给了费率才有）。结果通知在此之上追加`action_taken`与`action_result`（destroy另附`checkpoint_synced`声明文本）；触发通知另带`log_tail`证据尾巴（最近N行日志，行数与字节双上限——destroy后它是唯一机外幸存证据）。另有六类事件通知：`armed`（布防自检，含全部布防警告、`checkpoint_synced`、`config_source`、`postmortem`验尸结果）、`arm-refused`（预检拒绝布防的原因）、`heartbeat`（`--heartbeat-hours`开启时按预定序列外发，seq递增、错过不补发、失败不影响主循环、永不触发动作——心跳的缺席本身就是「探针已死」的机外信号）、`action-retry-succeeded`、`action-forbidden`（401/403权限拒绝，只发首个）、`watchdog-internal-error`（内部异常首次发生时，单次尝试）。
 
 ## 7. 配置总表（全部显式可配，文档写明默认值）
 
@@ -96,6 +96,12 @@ WAITING ──任一武装条件满足──> ARMED ──规则触发──> TR
 | `--webhook-format` / `--webhook-secret` | raw / 无 | 见§6飞书信封 |
 | `--done-regex` / `--on-done` | 无 / notify | 见§3 training-done |
 | `--test-fire` | 关 | 演习弹：走完全部布防校验后发一条与真实触发同构的测试通知即退出，绝不碰动作端点 |
+| `--heartbeat-hours` | 0（关；最小0.5） | 心跳通知（晨检不是监控流，文档只推荐8～12小时档） |
+| `--evidence-log-lines` / `--evidence-max-bytes` | 20 / 4096 | 触发通知的日志证据尾巴（行数与字节双上限） |
+| `--gpu-index` | 全部GPU | 只观察指定GPU序号（共享/异构实例场景） |
+| `--webhook-header` | 无（可重复） | 附加HTTP头（自架转发服务鉴权等） |
+| `--config` | 无（绝不自动加载） | JSON配置文件；CLI永远覆盖；破坏确认门两键禁入 |
+| `--status` | 关 | 读state打印人类可读摘要后退出（state本身即接口的人话版） |
 
 状态查询不做MCP服务器（查新明确：agent工具箱形态与驻留探针相悖，vastai-mcp已提供agent侧原语）——Claude Code要拉状态就`ssh <host> cat ~/.vast-watchdog/state.json`，state本身即接口。**此处是对调研报告切片A原规格的一处有记录偏离**（原文写「本地配一个只读MCP查询工具」），偏离理由：查新must_not_build第7条，且ssh cat零组件即达同等效果。
 
@@ -173,3 +179,12 @@ v0.4.1（发布前双审计：隐私专项＋v0.3/v0.4增量对抗评审，后�
 27. **修复中危M2**：「异常压过成功」升级为动作级——NaN已触发（同tick或更早）则training-done的动作降级为仅通知（失败路径finally里的清理打印不可信，绝不能拿去停毁一台用户可能正想上去验尸的实例）。
 28. 低危批量修复：破坏动作全程至多执行**一个**（不分种类），被抑制的后续破坏性触发在通知里如实说明（planned_action改notify＋note写明抑制）；`--once`下止损失败的note如实说「本轮即退出不会重试」；test-fire演习弹payload带`on_done`；`--checkpoint-synced`声明文本保留进armed通知/state/destroy结果通知（destroy后尸检最想要的一条）；stale多探针警告随armed通知外发；飞书URL配raw格式时布防警告（假200断点的旁门）；events内存上限200条。
 29. 隐私审计修正：删除`__pycache__`并加`.gitignore`（字节码内嵌本机绝对路径，为唯一发布阻断项）；本文件头部去除指向仓库外内部文档的死链；示例与措辞去除个人研究方向指纹。
+
+v0.5.0（功能扩充轮，实现panel排定的下一轮队列＋若干小件；用户指示本轮暂缓新增测试）：
+
+30. **心跳**`--heartbeat-hours`：合并panel两案规格——seq递增、预定时刻序列`start+k*H`、错过不补发、发送失败只记录不影响主循环、永不触发动作；默认关、最小0.5小时。不踩查新must_not_build第7条：无服务端、无任何据心跳的自动判定，是发给人看的状态通报。
+31. **测试债（下轮必还）**：v0.5全部新功能仅经①编译②既有107条回归全绿（证明零破坏）③CLI冒烟（status有无state两态、config合并与CLI覆盖、确认门键与未知键拒绝、heartbeat/gpu-index/webhook-header校验）。无专属断言测试的面：heartbeat时序与错过不补发、postmortem读写与clean标记全路径、log_tail字节预算与多字节截断、config类型矩阵与append类键、gpu-index过滤、--status输出、examples脚本语法。**补齐并全绿之前不发版不推送。**
+32. **验尸**unclean-exit-postmortem：state新增`shutdown`字段（全部正常退出路径写`"clean"`：触发完成/善终/`--once`/SIGINT/SIGTERM）；下次布防读到非clean的旧state→布防警告＋armed通知带`postmortem`（上只探针版本/run_name/最后tick/无人守护空窗秒数）。口径限定「同一state文件」，同名探针接续场景见README。
+33. **证据尾巴**trigger-evidence-tail：引擎维护最近N完整行滚动缓冲，触发payload与state带`log_tail`（行数`--evidence-log-lines`默认20＋字节`--evidence-max-bytes`默认4096双上限；feishu摘要的原始JSON截断保护仍在）。panel要求的「真实飞书体积实测」并入真机验证清单。
+34. **配置文件**`--config`：键与长参数dest同名；未知键/类型不符/禁入键（确认门两键与运行模式）→拒绝布防；显式CLI参数永远覆盖（经argv扫描判定「显式」）；绝不自动加载任何默认路径；armed通知带`config_source`。
+35. 小件：`--status`人类可读状态摘要（state即接口的人话版，`ssh host python3 watchdog.py --status`）；`--gpu-index`按序号过滤采样（共享/异构实例）；`--webhook-header`附加头（自架转发鉴权，通用单通道不变）；`examples/`三件——`onstart.sh`（随实例自启模板，外层while true兑现§13.22「不内置supervise」的用户侧载体，退出码0善终与2配置错均不重启）、`wd.example.json`、`webhook_receiver.py`（60秒本地试通）。
