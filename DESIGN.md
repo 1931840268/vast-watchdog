@@ -1,6 +1,6 @@
 # vast-watchdog设计基线
 
-版本：v0.5.0（v0.1→v0.2两名独立评审修订；v0.3布防API预检＋真进程e2e；v0.4设计panel裁决新增；v0.4.1发布前双审计修复；v0.5.0功能扩充轮——**注意§13.31的测试债**，见§13）　·　日期：2026-07-27　·　立项依据：立项前经14路agent调研与3路针对性查新确认「训练已死但实例仍在计费」为无人占据的真实空白（内部调研档案，未随仓库发布）
+版本：v0.5.1（v0.1→v0.2两名独立评审修订；v0.3布防API预检＋真进程e2e；v0.4设计panel裁决新增；v0.4.1发布前双审计修复；v0.5.0功能扩充轮；v0.5.1还清测试债＋增量评审修复，见§13）　·　日期：2026-07-27　·　立项依据：立项前经14路agent调研与3路针对性查新确认「训练已死但实例仍在计费」为无人占据的真实空白（内部调研档案，未随仓库发布）
 
 ## 1. 一句话定位
 
@@ -130,7 +130,7 @@ WAITING ──任一武装条件满足──> ARMED ──规则触发──> TR
 ## 11. 工程形态与测试策略
 
 - **单文件**`watchdog.py`，Python≥3.8，stdlib-only（argparse/dataclasses/json/os/re/shutil/signal/socket/subprocess/sys/threading/time/urllib）。训练机是Linux容器；本地Windows只用于开发与测试（测试不依赖nvidia-smi与网络）。`--gpu`在启动时检查nvidia-smi是否在PATH（fail fast）；GPU采样子进程跑在守护线程里带15秒看门狗侧超时——驱动挂死（D状态、SIGKILL无效）只丢当轮采样，绝不锁死主循环。SIGTERM与Ctrl+C同路清理（落盘state后退出）。
-- **测试**：107个测试、约340条断言，两层。单元层`tests/test_watchdog.py`（104个）：全部经依赖注入的假时钟/假日志源/假GPU采样/假传输离线运行（rename轮转一例依赖POSIX，Windows上跳过）；覆盖面：R1正则（含JSONL命中与「banana/nanoseconds」不误报）、存量日志跳过、跨poll劈行、R2武装重置与轮转、log-missing仅通知、R3窗口/失败清零/边界值/一次性、降级告警、ARMED两条武装路径、破坏确认门、解析顺序与`C.`前缀、成本口径、webhook自检拒绝布防、API预检四分支（found/not-found/401/5xx）、止损优先时序、失败标记pending与分钟级重试、state写失败不死、SIGINT落盘、`--once`、`--api-base`。端到端层`tests/test_e2e_local.py`（3个）：跑**真实watchdog.py子进程**＋本地真HTTP服务器（扮演webhook与Vast API），验证「布防自检→API预检→跳过存量日志→新增NaN触发→预告通知→PUT stop→结果通知→state落盘→退出」完整链路、飞书信封演习弹（含签名字段与「绝无动作端点调用」断言）、坏webhook真进程拒绝布防。
+- **测试**：146个测试、约440条断言，两层。单元层`tests/test_watchdog.py`（143个）：全部经依赖注入的假时钟/假日志源/假GPU采样/假传输离线运行（rename轮转一例依赖POSIX，Windows上跳过）；覆盖面：R1正则（含JSONL命中与「banana/nanoseconds」不误报）、存量日志跳过、跨poll劈行、R2武装重置与轮转、log-missing仅通知、R3窗口/失败清零/边界值/一次性、降级告警、ARMED两条武装路径、破坏确认门、解析顺序与`C.`前缀、成本口径、webhook自检拒绝布防、API预检四分支（found/not-found/401/5xx）、止损优先时序、失败标记pending与分钟级重试、state写失败不死、SIGINT落盘、`--once`、`--api-base`。端到端层`tests/test_e2e_local.py`（3个）：跑**真实watchdog.py子进程**＋本地真HTTP服务器（扮演webhook与Vast API），验证「布防自检→API预检→跳过存量日志→新增NaN触发→预告通知→PUT stop→结果通知→state落盘→退出」完整链路、飞书信封演习弹（含签名字段与「绝无动作端点调用」断言）、坏webhook真进程拒绝布防。
 - **验收命令**：`python -m unittest discover -s tests -v`全绿；`python watchdog.py --help`可用。
 
 ## 12. 风险登记（来自查新，立项时已知悉）
@@ -183,8 +183,12 @@ v0.4.1（发布前双审计：隐私专项＋v0.3/v0.4增量对抗评审，后�
 v0.5.0（功能扩充轮，实现panel排定的下一轮队列＋若干小件；用户指示本轮暂缓新增测试）：
 
 30. **心跳**`--heartbeat-hours`：合并panel两案规格——seq递增、预定时刻序列`start+k*H`、错过不补发、发送失败只记录不影响主循环、永不触发动作；默认关、最小0.5小时。不踩查新must_not_build第7条：无服务端、无任何据心跳的自动判定，是发给人看的状态通报。
-31. **测试债（下轮必还）**：v0.5全部新功能仅经①编译②既有107条回归全绿（证明零破坏）③CLI冒烟（status有无state两态、config合并与CLI覆盖、确认门键与未知键拒绝、heartbeat/gpu-index/webhook-header校验）。无专属断言测试的面：heartbeat时序与错过不补发、postmortem读写与clean标记全路径、log_tail字节预算与多字节截断、config类型矩阵与append类键、gpu-index过滤、--status输出、examples脚本语法。**补齐并全绿之前不发版不推送。**
+31. **测试债（已于v0.5.1还清）**：v0.5.0曾以「编译＋既有107回归＋CLI冒烟」代替专属测试；v0.5.1补齐全部欠测面（heartbeat时序与错过不补发、postmortem全路径、log_tail字节预算与多字节截断、config类型矩阵、gpu-index、--status、examples真实喂给解析器与bash语法），并因此抓出§13.36的一批真实缺陷——**「暂缓测试」的代价被完整量化了一次，此模式不再重复**。
 32. **验尸**unclean-exit-postmortem：state新增`shutdown`字段（全部正常退出路径写`"clean"`：触发完成/善终/`--once`/SIGINT/SIGTERM）；下次布防读到非clean的旧state→布防警告＋armed通知带`postmortem`（上只探针版本/run_name/最后tick/无人守护空窗秒数）。口径限定「同一state文件」，同名探针接续场景见README。
 33. **证据尾巴**trigger-evidence-tail：引擎维护最近N完整行滚动缓冲，触发payload与state带`log_tail`（行数`--evidence-log-lines`默认20＋字节`--evidence-max-bytes`默认4096双上限；feishu摘要的原始JSON截断保护仍在）。panel要求的「真实飞书体积实测」并入真机验证清单。
 34. **配置文件**`--config`：键与长参数dest同名；未知键/类型不符/禁入键（确认门两键与运行模式）→拒绝布防；显式CLI参数永远覆盖（经argv扫描判定「显式」）；绝不自动加载任何默认路径；armed通知带`config_source`。
 35. 小件：`--status`人类可读状态摘要（state即接口的人话版，`ssh host python3 watchdog.py --status`）；`--gpu-index`按序号过滤采样（共享/异构实例）；`--webhook-header`附加头（自架转发鉴权，通用单通道不变）；`examples/`三件——`onstart.sh`（随实例自启模板，外层while true兑现§13.22「不内置supervise」的用户侧载体，退出码0善终与2配置错均不重启）、`wd.example.json`、`webhook_receiver.py`（60秒本地试通）。
+
+v0.5.1（还清§13.31测试债＋增量对抗评审修复，146测试全绿）：
+
+36. 补测试过程与评审实证共抓出并修复：**正则回溯DoS**（默认NaN正则的`\w*loss\w*`在10万字符非匹配行上二次方回溯——实测90秒/行，8MB单行可卡死主循环数小时；修复为`SCAN_WINDOW=4096`扫描窗口＋默认正则的字面「loss」预筛，窗口外不判为文档化语义）；**示例配置被自己的解析器拒收**（`_说明`注释键命中未知键——评审点破「按意图写的测试」遮蔽症，现约定下划线开头＝注释键并把示例真实喂给`build_config`钉桩）；**argparse缩写前缀绕过CLI覆盖判定**（`--stall`不入显式集合、config可反杀命令行，最坏形态是通知被升级destroy——全局`allow_abbrev=False`根治，参数必须写全名）；**config类型矩阵加固**（int键拒绝小数、choices校验补上——`"on_trigger": "Stop"`曾能造成「planned_action写着Stop实际什么都不执行」的虚假安全感、help/version内置键拒收）；**onstart.sh的curl失败误判**（python对缺失脚本退出码恰为2，与「配置错误不重启」语义相撞致实例整晚裸奔——现循环内重试拉取）；旧版state误报验尸（无shutdown字段→不判）；`print_status`对畸形state不再traceback；心跳发送失败记入events且payload补hostname；证据尾巴字节预算严格不超（替换符反超已修）＋病态超长行入缓冲即截断；staleness阈值按state自己的poll_sec算；/etc/environment去重。

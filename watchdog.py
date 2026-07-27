@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, List, Optional, Tuple
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 # R1默认正则：只匹配loss类字段的NaN/Inf（含JSONL形态的引号键与Infinity），
 # 避免普通文本（如包名）误报。
@@ -44,6 +44,9 @@ VAST_API_BASE = "https://console.vast.ai/api/v0"
 
 # 止损动作失败后的分钟级重试间隔（秒）：绝不试3次就永久放弃。
 ACTION_RETRY_SEC = 300.0
+# 单行正则扫描窗口（字符）：病态超长行（如单行8MB的JSON dump）会让\w*类
+# 正则产生二次方回溯、把主循环卡死数小时——只扫每行前这么多字符，行为可预期。
+SCAN_WINDOW = 4096
 # GPU连续采样失败达到该轮数时，发一条降级告警（仅通知）。
 GPU_FAIL_ALERT_STREAK = 20
 
@@ -114,6 +117,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vast-watchdog",
         description="驻留训练机的进程外确定性探针：训练已死但实例还在烧钱时，通知并（仅预授权下）止损。",
+        allow_abbrev=False,  # 禁用缩写前缀：--stall这类缩写会绕过--config的
+                             # 「CLI显式参数永远覆盖」判定，静默让配置文件反杀命令行
     )
     p.add_argument("--log", help="训练日志文件路径（R1/R2依赖）")
     p.add_argument("--gpu", action="store_true", help="开启nvidia-smi采样（R3与武装条件①依赖）")
@@ -254,24 +259,38 @@ def _apply_config_file(parser: argparse.ArgumentParser, ns: argparse.Namespace,
     explicit = _explicit_dests(parser, argv)
     applied = 0
     for key, value in data.items():
+        if key.startswith("_"):
+            continue  # 下划线开头＝注释键（示例配置的_说明等），跳过
         if key in CONFIG_FORBIDDEN_KEYS:
             raise ConfigError(
                 "--config 禁止包含「%s」：破坏确认门与运行模式必须每次在命令行显式给出" % key)
         action = actions.get(key)
-        if action is None or not action.option_strings:
+        if (action is None or not action.option_strings
+                or isinstance(action, (argparse._HelpAction, argparse._VersionAction))):
             raise ConfigError("--config 含未知键「%s」（键名与长参数同名，如stall_min）" % key)
         if isinstance(action, argparse._StoreTrueAction):
             if not isinstance(value, bool):
                 raise ConfigError("--config 键「%s」应为布尔值" % key)
-        elif action.type in (float, int):
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
+        elif action.type is int:
+            # 拒绝20.5这类非整数值；20.0按JSON生成器常见形态放行并转int。
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError("--config 键「%s」应为整数" % key)
+            if isinstance(value, float) and not value.is_integer():
+                raise ConfigError("--config 键「%s」应为整数，收到%s" % (key, value))
+            value = int(value)
+        elif action.type is float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ConfigError("--config 键「%s」应为数字" % key)
+            value = float(value)
         elif action.__class__.__name__ == "_AppendAction":
             if not (isinstance(value, list) and all(isinstance(x, str) for x in value)):
                 raise ConfigError("--config 键「%s」应为字符串数组" % key)
         else:
             if not isinstance(value, str):
                 raise ConfigError("--config 键「%s」应为字符串" % key)
+        if action.choices and value not in action.choices:
+            raise ConfigError("--config 键「%s」取值只能是%s，收到「%s」"
+                              % (key, "/".join(map(str, action.choices)), value))
         if key in explicit:
             continue  # CLI显式给出的永远优先
         setattr(ns, key, value)
@@ -606,6 +625,8 @@ class Engine:
         self.cfg = cfg
         self.start = start_mono
         self.nan_re = re.compile(cfg.nan_regex)
+        # 默认正则必含字面"loss"：先做O(n)子串预筛，绕开回溯；自定义正则不预筛。
+        self._nan_probe = "loss" if cfg.nan_regex == DEFAULT_NAN_REGEX else None
         self.done_re = re.compile(cfg.done_regex) if cfg.done_regex else None
         self.armed = False
         self.armed_at: Optional[float] = None
@@ -631,6 +652,8 @@ class Engine:
                 break
             if cost > budget:
                 line = line.encode("utf-8")[:budget].decode("utf-8", "replace")
+                while len(line.encode("utf-8")) > budget:  # 替换符可能反超预算，收干净
+                    line = line[:-1]
                 cost = budget
             out.append(line)
             budget -= cost
@@ -677,13 +700,18 @@ class Engine:
         # 行缓冲只消费一次，R1与done规则共享同一批完整行。
         lines = self._complete_lines(log_text) if self.cfg.log else []
         if lines and self.cfg.evidence_log_lines > 0:
-            self.recent_lines.extend(lines)
+            # 单行截到max_bytes字符：病态超长行（如8MB的JSON dump）不许把探针撑胖。
+            cap = self.cfg.evidence_max_bytes
+            self.recent_lines.extend(l if len(l) <= cap else l[:cap] for l in lines)
             del self.recent_lines[:-self.cfg.evidence_log_lines]
 
         # R1 log-nan：布防即生效（NaN只出现在训练日志行；存量日志已被跳过）。
         # 同tick判定顺序写死：R1先于training-done——异常压过成功。
         if self.cfg.log and RULE_NAN not in self.triggered:
             for line in lines:
+                line = line[:SCAN_WINDOW]
+                if self._nan_probe is not None and self._nan_probe not in line.lower():
+                    continue
                 m = self.nan_re.search(line)
                 if m:
                     self.triggered.append(RULE_NAN)
@@ -701,6 +729,7 @@ class Engine:
         # 停毁一台用户可能正想上去验尸的实例。
         if self.done_re is not None and RULE_DONE not in self.triggered:
             for line in lines:
+                line = line[:SCAN_WINDOW]
                 m = self.done_re.search(line)
                 if m:
                     nan_seen = RULE_NAN in self.triggered
@@ -1081,6 +1110,8 @@ def read_postmortem(state_file: str, now_wall: float) -> Optional[Dict[str, obje
         return None
     if not isinstance(data, dict) or data.get("shutdown") == "clean":
         return None
+    if "shutdown" not in data:
+        return None  # v0.5之前的旧state没有该字段，无从判定死因，不误报
     last = data.get("updated_ts")
     if not isinstance(last, (int, float)):
         return None
@@ -1105,11 +1136,25 @@ def print_status(state_file: str) -> int:
     except ValueError:
         print("[vast-watchdog] state文件损坏：%s" % state_file)
         return 1
-    age = time.time() - s.get("updated_ts", 0)
+    if not isinstance(s, dict):
+        print("[vast-watchdog] state文件形态异常（非对象）：%s" % state_file)
+        return 1
+    try:
+        return _print_status_lines(s, state_file)
+    except Exception as e:  # 诊断命令绝不以traceback收场
+        print("[vast-watchdog] state字段形态异常（%r）：%s" % (e, state_file))
+        return 1
+
+
+def _print_status_lines(s: Dict[str, object], state_file: str) -> int:
+    age = time.time() - (s.get("updated_ts") or 0)
+    poll = (s.get("config") or {}).get("poll_sec") or 30
+    stale_after = 2 * float(poll) + 60  # 按该探针自己的轮询周期判「可能已死」
     lines = [
         "vast-watchdog %s　state=%s" % (s.get("version", "?"), state_file),
         "最后更新：%s（%.0f秒前%s）" % (s.get("updated_iso", "?"), age,
-                                        "——超过两个轮询周期，探针可能已死" if age > 120 else ""),
+                                        "——超过轮询周期太久，探针可能已死"
+                                        if age > stale_after else ""),
         "实验：%s　实例：%s" % (s.get("run_name") or "-", s.get("instance_id") or "-"),
         "状态：%s　武装方式：%s" % ("ARMED" if s.get("armed") else "WAITING",
                                     s.get("armed_by") or "-"),
@@ -1486,10 +1531,15 @@ def _run_loop(cfg: Config, deps: Deps, engine: Engine, start: float,
                         "run_name": cfg.name, "instance_id": cfg.instance_id,
                         "ts": hb_ts, "ts_iso": _iso_utc(hb_ts),
                     }
+                    hb["hostname"] = socket.gethostname()
                     if cfg.gpu and gpu_tail:
                         hb["gpu_util_tail"] = gpu_tail[-10:]
                     hb.update(estimate_cost(now - start, cfg.gpu_rate, cfg.storage_rate))
-                    deps.notifier.send(hb)
+                    hb_result = deps.notifier.send(hb)
+                    if not hb_result.get("ok"):
+                        # 心跳丢了要留痕：用户靠「心跳缺席」判探针死活，丢失必须可追溯。
+                        events.append({"ts": deps.wall(), "rule": "heartbeat-send-failed",
+                                       "notify": hb_result})
                     while next_hb is not None and next_hb <= now:
                         next_hb += cfg.heartbeat_hours * 3600.0
             except KeyboardInterrupt:

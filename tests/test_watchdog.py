@@ -1276,6 +1276,426 @@ class TestEnabledRules(unittest.TestCase):
         self.assertEqual(wd.enabled_rules(cfg2), ["gpu-idle"])
 
 
+class TestHeartbeat(unittest.TestCase):
+    def _cfg(self, d, extra):
+        argv = ["--log", os.path.join(d, "t.log"),
+                "--state-file", os.path.join(d, "s.json")] + extra
+        return wd.build_config(argv, {}, d)
+
+    def test_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            _w(os.path.join(d, "t.log"), "x\n")
+            with self.assertRaises(wd.ConfigError):
+                self._cfg(d, ["--heartbeat-hours", "0.2"])
+            self.assertEqual(self._cfg(d, ["--heartbeat-hours", "0"]).heartbeat_hours, 0)
+            self.assertEqual(self._cfg(d, ["--heartbeat-hours", "8"]).heartbeat_hours, 8.0)
+
+    def _run_with_sleeps(self, d, extra, step, n_sleeps, notify_http):
+        cfg = self._cfg(d, extra)
+        _w(cfg.log, "loss=0.5\n")
+        sleeps = {"n": 0}
+
+        def sleeper(sec):
+            sleeps["n"] += 1
+            if sleeps["n"] >= n_sleeps:
+                raise KeyboardInterrupt()
+
+        deps = make_deps(cfg, log_path=cfg.log, notify_http=notify_http,
+                         step=step, sleep=sleeper)
+        self.assertEqual(wd.run(cfg, deps), 0)
+        return [json.loads(c["body"].decode("utf-8")) for c in notify_http.calls]
+
+    def test_fires_on_schedule_with_seq(self):
+        # step=1000：start=1000，各轮now=2000/4000/6000…（snapshot也耗一次mono）。
+        # H=0.5小时=1800秒→预定点2800/4600/6400…→now=4000与6000两次命中。
+        with tempfile.TemporaryDirectory() as d:
+            payloads = self._run_with_sleeps(
+                d, ["--heartbeat-hours", "0.5", "--webhook", "http://x/h",
+                    "--gpu-rate", "0.5", "--arm-after-min", "100000"],
+                step=1000.0, n_sleeps=3,
+                notify_http=FakeHttp([]))
+            hbs = [p for p in payloads if p.get("event") == "heartbeat"]
+            self.assertEqual([h["seq"] for h in hbs], [1, 2])
+            self.assertEqual(hbs[0]["state"], "WAITING")
+            self.assertIn("probe_uptime_hours", hbs[0])
+            self.assertIn("est_burned_usd_since_probe_start", hbs[0])
+
+    def test_missed_beats_not_compensated(self):
+        # step=100000：一轮就跨过几十个预定点，也只发一条（错过不补发）。
+        with tempfile.TemporaryDirectory() as d:
+            payloads = self._run_with_sleeps(
+                d, ["--heartbeat-hours", "0.5", "--webhook", "http://x/h"],
+                step=100000.0, n_sleeps=1, notify_http=FakeHttp([]))
+            hbs = [p for p in payloads if p.get("event") == "heartbeat"]
+            self.assertEqual([h["seq"] for h in hbs], [1])
+
+    def test_disabled_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            payloads = self._run_with_sleeps(
+                d, ["--webhook", "http://x/h"], step=100000.0, n_sleeps=2,
+                notify_http=FakeHttp([]))
+            self.assertEqual([p for p in payloads if p.get("event") == "heartbeat"], [])
+
+    def test_send_failure_recorded_in_events(self):
+        # v0.5.1评审L5：用户靠「心跳缺席」判探针死活，心跳丢失必须可追溯。
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._cfg(d, ["--heartbeat-hours", "0.5", "--webhook", "http://x/h",
+                                "--stall-min", "100000", "--arm-after-min", "100000"])
+            _w(cfg.log, "loss=0.5\n")
+            sleeps = {"n": 0}
+
+            def sleeper(sec):
+                sleeps["n"] += 1
+                if sleeps["n"] >= 2:
+                    raise KeyboardInterrupt()
+
+            # armed成功；心跳3次尝试全500。
+            deps = make_deps(cfg, log_path=cfg.log,
+                             notify_http=FakeHttp([200, 500, 500, 500]),
+                             step=1000.0, sleep=sleeper)
+            self.assertEqual(wd.run(cfg, deps), 0)
+            with open(cfg.state_file, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            rules = [e.get("rule") for e in state["events"]]
+            self.assertIn("heartbeat-send-failed", rules)
+
+
+class TestPostmortem(unittest.TestCase):
+    def test_read_postmortem_pure(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.json")
+            self.assertIsNone(wd.read_postmortem(path, 1000.0))          # 不存在
+            _w(path, "not json")
+            self.assertIsNone(wd.read_postmortem(path, 1000.0))          # 损坏
+            _w(path, json.dumps({"shutdown": "clean", "updated_ts": 900}))
+            self.assertIsNone(wd.read_postmortem(path, 1000.0))          # 善终
+            _w(path, json.dumps({"shutdown": None, "updated_ts": 400.0,
+                                 "run_name": "exp1", "version": "0.5.0"}))
+            pm = wd.read_postmortem(path, 1000.0)
+            self.assertTrue(pm["previous_unclean_exit"])
+            self.assertEqual(pm["unmonitored_gap_sec"], 600.0)
+            self.assertEqual(pm["previous_run_name"], "exp1")
+            _w(path, json.dumps({"shutdown": None}))                     # 无时间戳
+            self.assertIsNone(wd.read_postmortem(path, 1000.0))
+            _w(path, json.dumps({"updated_ts": 400.0}))  # v0.5前旧state无shutdown字段
+            self.assertIsNone(wd.read_postmortem(path, 1000.0))          # 无从判定，不误报
+
+    def test_clean_mark_written_on_once_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["--log", os.path.join(d, "t.log"), "--once",
+                    "--state-file", os.path.join(d, "s.json")]
+            cfg = wd.build_config(argv, {}, d)
+            _w(cfg.log, "loss=0.5\n")
+            wd.run(cfg, make_deps(cfg, log_path=cfg.log))
+            with open(cfg.state_file, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["shutdown"], "clean")
+
+    def test_unclean_state_reported_in_armed(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "s.json")
+            _w(state, json.dumps({"shutdown": None, "updated_ts": 1700000000.0 - 600,
+                                  "run_name": "prev"}))
+            argv = ["--log", os.path.join(d, "t.log"), "--once",
+                    "--webhook", "http://x/h", "--state-file", state]
+            cfg = wd.build_config(argv, {}, d)
+            _w(cfg.log, "loss=0.5\n")
+            http = FakeHttp([200])
+            wd.run(cfg, make_deps(cfg, log_path=cfg.log, notify_http=http))
+            armed = http.payload(0)
+            self.assertEqual(armed["event"], "armed")
+            self.assertTrue(armed["postmortem"]["previous_unclean_exit"])
+            self.assertEqual(armed["postmortem"]["unmonitored_gap_sec"], 600.0)
+            self.assertTrue(any("未正常退出" in w for w in armed["warnings"]))
+
+    def test_clean_state_gives_no_postmortem(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "s.json")
+            _w(state, json.dumps({"shutdown": "clean", "updated_ts": 1.0}))
+            argv = ["--log", os.path.join(d, "t.log"), "--once",
+                    "--webhook", "http://x/h", "--state-file", state]
+            cfg = wd.build_config(argv, {}, d)
+            _w(cfg.log, "loss=0.5\n")
+            http = FakeHttp([200])
+            wd.run(cfg, make_deps(cfg, log_path=cfg.log, notify_http=http))
+            self.assertIsNone(http.payload(0)["postmortem"])
+
+
+class TestEvidenceTail(unittest.TestCase):
+    def test_line_count_cap(self):
+        e = wd.Engine(mkcfg(gpu=False, evidence_log_lines=3), 0.0)
+        e.tick(1.0, True, "l1\nl2\nl3\nl4\nl5\n", None, True)
+        self.assertEqual(e.log_tail(), ["l3", "l4", "l5"])
+
+    def test_byte_budget_keeps_newest(self):
+        e = wd.Engine(mkcfg(gpu=False, evidence_log_lines=10,
+                            evidence_max_bytes=12), 0.0)
+        e.tick(1.0, True, "aaaaaaaa\nbbbbbbbb\ncccc\n", None, True)
+        tail = e.log_tail()
+        self.assertIn("cccc", tail)          # 最新的必须在
+        self.assertNotIn("aaaaaaaa", tail)   # 最旧的被预算挤掉
+
+    def test_multibyte_truncation_safe_and_within_budget(self):
+        e = wd.Engine(mkcfg(gpu=False, evidence_log_lines=5,
+                            evidence_max_bytes=8), 0.0)
+        e.tick(1.0, True, "中文中文中文中文\n", None, True)
+        tail = e.log_tail()
+        self.assertEqual(len(tail), 1)
+        # v0.5.1评审L3：替换符曾使字节量反超预算，现严格不超。
+        self.assertLessEqual(len(tail[0].encode("utf-8")), 8)
+
+    def test_pathological_long_line_capped_in_memory(self):
+        # v0.5.1实测抓到的DoS面：默认正则在10万字符非匹配行上二次方回溯（90秒/行）。
+        # 现在有SCAN_WINDOW＋子串预筛，本用例同时是性能回归钉（变慢会拖垮整个套件）。
+        e = wd.Engine(mkcfg(gpu=False, evidence_log_lines=5,
+                            evidence_max_bytes=1024), 0.0)
+        e.tick(1.0, True, "x" * 100000 + "\n", None, True)   # 病态超长单行
+        self.assertLessEqual(len(e.recent_lines[0]), 1024)   # 入缓冲即截断
+
+    def test_scan_window_semantics(self):
+        e = wd.Engine(mkcfg(gpu=False), 0.0)
+        t = e.tick(1.0, True, "x" * 100 + " loss=nan\n", None, True)
+        self.assertEqual([x.rule for x in t], [wd.RULE_NAN])   # 窗口内照常命中
+        e2 = wd.Engine(mkcfg(gpu=False), 0.0)
+        t2 = e2.tick(1.0, True, "x" * (wd.SCAN_WINDOW + 100) + " loss=nan\n", None, True)
+        self.assertEqual(t2, [])   # 窗口外不判（文档写明的防DoS语义）
+
+    def test_disabled_with_zero(self):
+        e = wd.Engine(mkcfg(gpu=False, evidence_log_lines=0), 0.0)
+        e.tick(1.0, True, "l1\nl2\n", None, True)
+        self.assertEqual(e.log_tail(), [])
+
+    def test_tail_in_trigger_payload_and_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["--log", os.path.join(d, "t.log"), "--once",
+                    "--webhook", "http://x/h",
+                    "--state-file", os.path.join(d, "s.json")]
+            cfg = wd.build_config(argv, {}, d)
+            _w(cfg.log, "epoch 1 ok\nloss=nan\n")
+            http = FakeHttp([200, 200])
+            wd.run(cfg, make_deps(cfg, log_path=cfg.log, notify_http=http))
+            trig = http.payload(1)
+            self.assertEqual(trig["rule"], "log-nan")
+            self.assertIn("loss=nan", trig["log_tail"])
+            self.assertIn("epoch 1 ok", trig["log_tail"])
+            with open(cfg.state_file, "r", encoding="utf-8") as f:
+                self.assertIn("loss=nan", json.load(f)["log_tail"])
+
+
+class TestConfigFile(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.d = self._tmp.name
+        self.logpath = os.path.join(self.d, "t.log")
+        _w(self.logpath, "x\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def bc(self, config_obj, extra=None, env=None):
+        cfg_path = os.path.join(self.d, "wd.json")
+        _w(cfg_path, json.dumps(config_obj))
+        argv = ["--log", self.logpath, "--config", cfg_path] + (extra or [])
+        return wd.build_config(argv, env or {}, self.d)
+
+    def test_merge_and_cli_override(self):
+        cfg = self.bc({"stall_min": 45, "gpu_rate": 0.5, "name": "cfg-exp"},
+                      extra=["--stall-min", "10"])
+        self.assertEqual(cfg.stall_min, 10.0)          # CLI永远覆盖
+        self.assertEqual(cfg.gpu_rate, 0.5)
+        self.assertEqual(cfg.name, "cfg-exp")
+        self.assertTrue(cfg.state_file.endswith("state-cfg-exp.json"))  # 派生也生效
+        self.assertTrue(any("已从--config加载2项" in w for w in cfg.warnings))
+
+    def test_forbidden_keys(self):
+        for key in ("i_accept_data_loss", "checkpoint_synced", "status", "config"):
+            with self.assertRaises(wd.ConfigError):
+                self.bc({key: True if key != "checkpoint_synced" else "s3://x"})
+
+    def test_unknown_key(self):
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"no_such_key": 1})
+
+    def test_type_matrix(self):
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"stall_min": "45"})               # 数字键给字符串
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"gpu": "yes"})                    # 布尔键给字符串
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"webhook": 123})                  # 字符串键给数字
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"webhook_header": "X: 1"})        # append键须为数组
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"stall_min": True})               # bool不算数字
+        cfg = self.bc({"webhook_header": ["X-Token: abc"]})
+        self.assertEqual(cfg.webhook_headers, {"X-Token": "abc"})
+
+    def test_comment_keys_skipped(self):
+        cfg = self.bc({"_note": "任何说明", "gpu_rate": 0.5})
+        self.assertEqual(cfg.gpu_rate, 0.5)
+        self.assertTrue(any("加载1项" in w for w in cfg.warnings))
+
+    def test_int_key_accepts_whole_float_rejects_fraction(self):
+        cfg = self.bc({"evidence_log_lines": 20.0})   # JSON生成器常见形态
+        self.assertEqual(cfg.evidence_log_lines, 20)
+        self.assertIsInstance(cfg.evidence_log_lines, int)
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"evidence_log_lines": 20.5})
+
+    def test_choices_enforced(self):
+        # v0.5.1评审M2：大小写笔误的on_trigger若被放行，会造成
+        # 「planned_action写着Stop、实际什么都不会执行」的虚假安全感。
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"on_trigger": "Stop"})
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"webhook_format": "slack"})
+
+    def test_builtin_action_keys_rejected(self):
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"help": True})
+        with self.assertRaises(wd.ConfigError):
+            self.bc({"version": "x"})
+
+    def test_cli_abbreviation_disabled(self):
+        # v0.5.1评审H2：缩写前缀会绕过「CLI显式覆盖config」判定，已全局禁用。
+        with self.assertRaises(SystemExit):
+            wd.build_config(["--log", self.logpath, "--stall", "10"], {}, self.d)
+
+    def test_bad_file(self):
+        with self.assertRaises(wd.ConfigError):
+            cfg_path = os.path.join(self.d, "bad.json")
+            _w(cfg_path, "{broken")
+            wd.build_config(["--log", self.logpath, "--config", cfg_path], {}, self.d)
+        with self.assertRaises(wd.ConfigError):
+            wd.build_config(["--log", self.logpath, "--config",
+                             os.path.join(self.d, "missing.json")], {}, self.d)
+        with self.assertRaises(wd.ConfigError):
+            cfg_path = os.path.join(self.d, "arr.json")
+            _w(cfg_path, "[1,2]")
+            wd.build_config(["--log", self.logpath, "--config", cfg_path], {}, self.d)
+
+    def test_config_source_in_armed(self):
+        cfg = self.bc({"gpu_rate": 0.5}, extra=["--once", "--webhook", "http://x/h",
+                                                "--state-file",
+                                                os.path.join(self.d, "s.json")])
+        http = FakeHttp([200])
+        wd.run(cfg, make_deps(cfg, log_path=cfg.log, notify_http=http))
+        self.assertTrue(http.payload(0)["config_source"].endswith("wd.json"))
+
+
+class TestGpuIndexAndHeaders(unittest.TestCase):
+    def test_gpu_index_parse(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "t.log")
+            _w(log, "x\n")
+            cfg = wd.build_config(["--log", log, "--gpu", "--gpu-index", "1,0"], {}, d)
+            self.assertEqual(cfg.gpu_indices, [0, 1])
+            with self.assertRaises(wd.ConfigError):
+                wd.build_config(["--log", log, "--gpu", "--gpu-index", "-1"], {}, d)
+
+    def test_parse_filters_by_index(self):
+        self.assertEqual(wd.GpuSampler.parse("10\n90\n", {0}), 10.0)
+        self.assertEqual(wd.GpuSampler.parse("10\n90\n", {0, 1}), 90.0)
+        self.assertIsNone(wd.GpuSampler.parse("10\n", {5}))   # 序号越界→无有效采样
+        s = wd.GpuSampler(runner=lambda: "10\n90\n", indices=[0])
+        self.assertEqual(s.sample(), 10.0)
+
+    def test_custom_headers_sent(self):
+        http = FakeHttp([200])
+        n = wd.WebhookNotifier("http://x", http=http, sleep=lambda s: None,
+                               extra_headers={"X-Token": "abc"})
+        n.send({})
+        self.assertEqual(http.calls[0]["headers"]["X-Token"], "abc")
+        self.assertIn("Content-Type", http.calls[0]["headers"])
+
+
+class TestStatusCommand(unittest.TestCase):
+    def test_missing_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(wd.print_status(os.path.join(d, "none.json")), 1)
+
+    def test_corrupt_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.json")
+            _w(path, "{broken")
+            self.assertEqual(wd.print_status(path), 1)
+
+    def test_valid_json_wrong_shape_no_traceback(self):
+        # v0.5.1评审L1：诊断命令绝不以traceback收场。
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.json")
+            _w(path, "[1, 2]")
+            self.assertEqual(wd.print_status(path), 1)
+            _w(path, json.dumps({"updated_ts": "not-a-number"}))
+            self.assertEqual(wd.print_status(path), 1)
+
+    def test_summary_after_run(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["--log", os.path.join(d, "t.log"), "--once",
+                    "--state-file", os.path.join(d, "s.json")]
+            cfg = wd.build_config(argv, {}, d)
+            _w(cfg.log, "loss=0.5\n")
+            wd.run(cfg, make_deps(cfg, log_path=cfg.log))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = wd.print_status(cfg.state_file)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("WAITING", out)
+            self.assertIn("clean", out)
+
+    def test_status_flag_skips_arm_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = wd.build_config(["--status"], {}, d)   # 无--log/--gpu也合法
+            self.assertTrue(cfg.status)
+            self.assertTrue(cfg.state_file.endswith("state.json"))
+
+
+class TestExamples(unittest.TestCase):
+    EX = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      "examples")
+
+    def test_example_config_is_valid_json_with_known_keys(self):
+        with open(os.path.join(self.EX, "wd.example.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        parser_dests = {a.dest for a in wd._build_parser()._actions}
+        for key in data:
+            if key.startswith("_"):
+                continue  # 注释键
+            self.assertIn(key, parser_dests, key)
+            self.assertNotIn(key, wd.CONFIG_FORBIDDEN_KEYS, key)
+
+    def test_example_config_passes_the_real_parser(self):
+        # v0.5.1评审H1的回归钉：示例配置必须真实喂给build_config走通，
+        # 「按意图写的测试」曾遮蔽过「_说明键被解析器拒收」。
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "t.log")
+            _w(log, "x\n")
+            cfg = wd.build_config(
+                ["--log", log, "--config", os.path.join(self.EX, "wd.example.json")],
+                {}, d)
+            self.assertEqual(cfg.heartbeat_hours, 8.0)
+            self.assertEqual(cfg.webhook_format, "feishu")
+            self.assertEqual(cfg.gpu_rate, 0.35)
+
+    def test_receiver_compiles(self):
+        import py_compile
+        py_compile.compile(os.path.join(self.EX, "webhook_receiver.py"), doraise=True)
+
+    def test_onstart_bash_syntax(self):
+        # Windows坑：CreateProcess先搜System32再搜PATH，裸"bash"会命中WSL的bash
+        # （读不了C:/路径）；必须用shutil.which按PATH解析出的完整路径。
+        import shutil as sh
+        import subprocess as sp
+        bash = sh.which("bash")
+        if not bash or "system32" in bash.lower():
+            self.skipTest("无可用的非WSL bash做语法检查")
+        path = os.path.join(self.EX, "onstart.sh").replace("\\", "/")
+        r = sp.run([bash, "-n", path], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
 def dataclasses_replace_log(deps, watcher):
     return wd.Deps(mono=deps.mono, wall=deps.wall, sleep=deps.sleep,
                    log_watcher=watcher, gpu_sampler=deps.gpu_sampler,
